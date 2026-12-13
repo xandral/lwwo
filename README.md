@@ -2,8 +2,8 @@
   <img src="docs/images/lwwo.png" width="104" height="104" alt="lwwo owl">
 </p>
 <h1 align="center">lwwo</h1>
-<p align="center"><strong>Lightweight Workflow Orchestrator</strong><br>
-Run scheduled commands with dependencies, retries and logs in the terminal.</p>
+<p align="center"><strong>DAGs without the drag.</strong><br>
+A lightweight workflow orchestrator with scheduling, retries and live logs in one binary.</p>
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#a-report-from-real-files">Example pipeline</a> ·
