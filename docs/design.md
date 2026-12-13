@@ -58,7 +58,9 @@ The system has seven parts. Master, worker, shim and client are the same Rust bi
 | Task | the actual work | a command, run as a process on the worker's host; containers and code checkouts, when needed, are part of the command |
 | Client | commands and a terminal interface: the CLI (`lwwo apply`, `run`, `logs`…) and the TUI, which shows DAGs, runs, tasks, workers and logs and accepts actions from the keyboard, in the style of k9s | uses only the master's HTTP API, with streaming for updates; the TUI is built with ratatui |
 
-`lwwo standalone` runs a master and a worker in one process, with data in `./lwwo-data` and the API on `127.0.0.1:7070` without a token: the same components, for trying lwwo on one machine.
+`lwwo standalone` runs a master and a worker in one process, with data in `./lwwo-data` and the API on `127.0.0.1:7070` without a token. It exits when either component stops. Token authentication requires `lwwo master`.
+
+`lwwo local` runs one trusted file in the foreground. A temporary master and worker use authenticated connections on dynamically allocated loopback ports. The master stores the original YAML and pauses the DAG in the same transaction, so a cron tick cannot create another run. The client submits a manual run and reads each finished attempt's log once. If interrupted, the worker stops accepting assignments and the command asks outstanding shims to cancel before removing the temporary directory.
 
 ## Code structure
 
@@ -550,7 +552,7 @@ The orchestrator launches tasks and collects their outcomes; data and secrets re
 - **Run identity.** Every task receives the run id, the logical time, the task name, the attempt number and the parameters, as `LWWO_*` environment variables and through templates.
 - **No data passing.** lwwo does not pass data between tasks: it neither captures, stores nor transfers task output, and the only result of a task is its exit code. Tasks exchange data through a location derived from the run identity, for example `s3://data/{{ run.date }}/sales.parquet` or `/data/$LWWO_RUN_ID/raw.json`, which must be reachable from every worker that can run them. A path built from the run id is unique per run; one built from the run date is shared by all runs for that day. The attempt number does not belong in an output path, since the next task could not know which attempt to read.
 - **Idempotence.** Tasks must be safe to run again: a task that runs twice rewrites the same output.
-- **Working directory.** Each attempt runs in a private directory (`LWWO_WORKDIR`, `/work` in a container), created before the task starts and removed when the attempt ends. A `source` checkout is placed there. It holds temporary files, not data shared between tasks.
+- **Working directory.** Each attempt runs in a private directory (`LWWO_WORKDIR`), created before the task starts and removed when the attempt ends. Scripts and inputs stored elsewhere need paths that resolve on the worker.
 - **Outcome.** Exit code 0 is success; any other code, or a timeout, is failure.
 - **No secret management.** Tasks obtain secrets from the service already in place, such as Vault or a cloud secret manager, using the identity of the worker's machine. Secret values never belong in the YAML.
 - **Environment.** A task inherits the worker's environment, except the worker's own `LWWO_` variables, such as its token, which are removed, plus its `env` and the `LWWO_*` variables of the run.
@@ -585,6 +587,7 @@ The shim, not the task, writes every line, and every line has the same three fie
 
 - **The time is when the shim read the line,** in UTC milliseconds by the worker's clock. It is not a time the task printed, and it is not corrected for clock differences between machines.
 - **A line ends at `\n`.** The trailing `\n` or `\r\n` is removed, and the shim adds its own `\n`. Output that ends without a newline becomes a last line when the stream closes.
+- **Long lines.** The shim splits stdout and stderr into records of at most 16 KiB of input text, keeping UTF-8 characters intact. Each piece gets its own timestamp and the original stream tag. The queue to the spool holds up to 32 records. When it fills, pipe reads wait for the writer to catch up.
 - **Text is UTF-8.** Bytes that are not valid UTF-8 are replaced with `U+FFFD`. A tab inside the text is kept: only the first two tabs of a line separate fields.
 - **stdout and stderr are read separately,** so their relative order is the order in which the shim read them. Lines from the same stream keep their order.
 - **The log file holds exactly these lines** on the worker and on the master. The API serves them unchanged; the CLI and the TUI format them.
@@ -762,7 +765,7 @@ CLI, TUI and scripts use only this API. Each request becomes a message to the ma
 
 | Method and path | Effect |
 | --- | --- |
-| `POST /dags` | applies a DAG; the body is the YAML |
+| `POST /dags` | applies a YAML definition and returns the name, hash, `new_version`, `paused`, `scheduled` and `next_fire` |
 | `GET /dags`, `GET /dags/<name>` | list and detail |
 | `POST /dags/<name>/pause`, `/resume` | pauses or resumes the schedule |
 | `DELETE /dags/<name>` | removes the DAG |
@@ -777,6 +780,7 @@ CLI, TUI and scripts use only this API. Each request becomes a message to the ma
 | `GET /events` | a stream with one line for every change |
 
 - **Streaming updates:** the TUI listens on `/events` and reloads the current screen at every line.
+- **Waiting for runs.** The client subscribes to `/events` before reading the run. It checks the current state again after each group of notifications. A queued rerun response includes `previous_attempts`. If cancellation restores an older successful state without adding an attempt, the wait reports that the rerun never started.
 - **Errors** are an HTTP status and `{"error": "…"}`, with a message that states the remedy.
 - **Authentication** is `Authorization: Bearer <token>`, except with `auth = "none"`.
 
@@ -787,6 +791,8 @@ CLI, TUI and scripts use only this API. Each request becomes a message to the ma
 | `lwwo master --config master.toml` | starts the master |
 | `lwwo worker --config worker.toml` | starts a worker |
 | `lwwo standalone` | runs master and worker in one process, with data in `./lwwo-data` and the API on `127.0.0.1:7070` without a token; accepts the master's settings, plus the worker's in a `[worker]` section |
+| `lwwo check <file>... [--next N]` | validates all files offline and lists dependencies, optionally previewing 1 to 100 future cron occurrences with the DAG's time zone or UTC |
+| `lwwo local <file>` | runs a YAML file once locally with optional `--at`, `--param`, `--slots` and repeatable `--label` |
 | `lwwo tui` | opens the TUI; with `--demo`, on sample data without a master |
 
 All other commands talk to a running master through its API:
@@ -794,12 +800,13 @@ All other commands talk to a running master through its API:
 | Command | Effect |
 | --- | --- |
 | `lwwo apply <file>` | validates a DAG and stores its version |
-| `lwwo run <dag>` | starts a run manually, with `--at` and `--param` |
+| `lwwo run <dag>` | starts a manual run with optional `--at` and `--param`. Accepts `--wait` and `--timeout` |
+| `lwwo wait <run>` | follows a run to completion. Only success exits with code 0. An optional `--timeout` limits the client wait |
 | `lwwo dags`, `lwwo runs`, `lwwo workers`, `lwwo status` | lists and status |
 | `lwwo show <run>` | a run with its tasks; a prefix of the id is sufficient |
 | `lwwo logs <run> <task>` | the log of a task, with `--attempt` and `--follow` |
 | `lwwo cancel <run>` | cancels a run |
-| `lwwo rerun <run>` | reruns the failed tasks, one task (`--task`, `--only`) or all (`--all`) |
+| `lwwo rerun <run>` | reruns the failed tasks, one task (`--task`, `--only`) or all (`--all`). Accepts `--wait` and `--timeout` |
 | `lwwo pause <dag>`, `lwwo resume <dag>`, `lwwo delete <dag>` | pauses or resumes the schedule; removes the DAG |
 | `lwwo drain <worker>` | the worker finishes its tasks and accepts no more |
 | `lwwo worker remove <name>` | removes a worker and revokes its certificate |
@@ -936,6 +943,8 @@ lwwo/
         ├── build.rs            # generates the gRPC code from proto/
         ├── src/
         │   ├── main.rs         # commands
+        │   ├── check.rs        # offline validation and cron preview
+        │   ├── local.rs        # one foreground run
         │   ├── config.rs       # TOML, environment variables, flags
         │   ├── dsl/            # YAML parsing and validation, templates
         │   ├── zone.rs         # IANA time zones for the core
@@ -1006,6 +1015,7 @@ The core has none. The binary uses:
 | Logging | tracing |
 | timerfd, signals, disk | rustix |
 | Run ids | uuid (v7) |
+| Temporary local state | tempfile |
 | Errors | anyhow |
 
 ### Tests and checks

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt as _;
@@ -71,6 +72,11 @@ pub(crate) async fn apply(client: &Client, file: &Path) -> Result<()> {
     );
     match applied["next_fire"].as_i64() {
         Some(next) => println!("next run: {}", format_local(next)),
+        None if applied["paused"] == true => println!(
+            "paused: resume with `lwwo resume {}`",
+            text(&applied["name"])
+        ),
+        None if applied["scheduled"] == true => println!("the schedule has no future occurrence"),
         None => println!(
             "no schedule: start it with `lwwo run {}`",
             text(&applied["name"])
@@ -79,28 +85,114 @@ pub(crate) async fn apply(client: &Client, file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `lwwo run <dag> [--at …] [--param name=value]…`.
-pub(crate) async fn run(
-    client: &Client,
-    dag: &str,
-    at: Option<&str>,
-    params: &[String],
-) -> Result<()> {
+/// Submits a manual run exactly once, independently of any later wait.
+pub(crate) async fn trigger(client: &Client, dag: &str, inputs: &crate::Inputs) -> Result<Value> {
     let mut values = BTreeMap::new();
-    for param in params {
+    for param in &inputs.params {
         let Some((name, value)) = param.split_once('=') else {
             bail!("`--param {param}` must be written as name=value");
         };
         values.insert(name.to_owned(), value.to_owned());
     }
-    let started = client
+    client
         .post(
             &format!("/dags/{dag}/runs"),
-            &json!({ "at": at, "params": values }),
+            &json!({ "at": inputs.at, "params": values }),
         )
-        .await?;
-    println!("{} {}", text(&started["id"]), text(&started["state"]));
-    Ok(())
+        .await
+}
+
+/// The response to a run or rerun. With --wait, stdout gets just the final state.
+pub(crate) async fn started(client: &Client, answer: &Value, options: crate::Wait) -> Result<()> {
+    if !options.wait {
+        done(answer, &["id", "state"]);
+        return Ok(());
+    }
+    let id = answer["id"].as_str().context("missing run id")?;
+    eprintln!("{id} {}", text(&answer["state"]));
+    wait(
+        client,
+        id,
+        options.timeout,
+        answer["previous_attempts"].as_u64(),
+    )
+    .await
+}
+
+/// Waits for an existing run. A broken connection can be retried by id.
+pub(crate) async fn wait(
+    client: &Client,
+    run: &str,
+    timeout: Option<Duration>,
+    previous_attempts: Option<u64>,
+) -> Result<()> {
+    let watch = follow_run(client, run, previous_attempts, None);
+    let result = match timeout {
+        Some(limit) => tokio::time::timeout(limit, watch).await.with_context(|| {
+            format!("timed out waiting for {run}. Resume with `lwwo wait {run}`")
+        })?,
+        None => watch.await,
+    };
+    let detail = result.with_context(|| format!("could not follow run {run}"))?;
+    done(&detail["run"], &["id", "state"]);
+    match detail["run"]["state"].as_str() {
+        Some("success") => Ok(()),
+        Some("cancelled") => bail!("run {run} was cancelled"),
+        _ => {
+            if let Some(task) = detail["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|t| t["state"] == "failed"))
+            {
+                let name = text(&task["task"]);
+                bail!("task `{name}` failed. Inspect it with `lwwo logs {run} {name}`");
+            }
+            bail!("run {run} failed. Inspect it with `lwwo show {run}`")
+        }
+    }
+}
+
+/// Subscribe before taking the first snapshot: even a one-command run can
+/// finish between those two requests. Each notification invalidates the
+/// snapshot, so several changes arriving together need only one read.
+pub(crate) async fn follow_run(
+    client: &Client,
+    run: &str,
+    mut previous_attempts: Option<u64>,
+    mut output: Option<crate::local::Output>,
+) -> Result<Value> {
+    let mut changes = client
+        .stream("/events")
+        .await?
+        .bytes_stream()
+        .ready_chunks(256);
+    let mut path = format!("/runs/{run}");
+    loop {
+        let detail = client.get(&path).await?;
+        let id = detail["run"]["id"].as_str().context("missing run id")?;
+        // A prefix that was unique at the start can become ambiguous.
+        path = format!("/runs/{id}");
+        if let Some(output) = &mut output {
+            output.print(client, id, &detail).await?;
+        }
+        let attempts = detail["attempts"]
+            .as_array()
+            .context("missing attempts")?
+            .len() as u64;
+        match detail["run"]["state"].as_str() {
+            Some("success" | "failed" | "cancelled") => {
+                if previous_attempts == Some(attempts) && detail["run"]["state"] == "success" {
+                    bail!("the queued rerun of {id} did not start");
+                }
+                return Ok(detail);
+            }
+            Some("queued") if attempts > 0 => previous_attempts = Some(attempts),
+            Some("running" | "queued") => {}
+            _ => bail!("unknown state for run {id}"),
+        }
+        for change in changes.next().await.context("the event stream closed")? {
+            change?;
+        }
+    }
 }
 
 /// `lwwo dags`.

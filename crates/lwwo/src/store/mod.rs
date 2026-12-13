@@ -702,6 +702,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The number of attempts recorded before a run is queued for a rerun.
+    pub(crate) fn attempt_count(&self, run: &str) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM task_attempts WHERE run_id = ?1",
+            [run],
+            |row| row.get(0),
+        )?)
+    }
+
     // Workers and tokens
 
     /// Registers a worker that joined, or its new certificate.

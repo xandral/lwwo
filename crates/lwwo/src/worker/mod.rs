@@ -453,6 +453,26 @@ impl Worker {
     }
 }
 
+/// A foreground run has no future worker to recover its attempts. Ask
+/// any shims still running to stop before removing their journals.
+pub(crate) async fn stop_local(data_dir: &Path) -> bool {
+    let pending = journal::scan(&data_dir.join("attempts"));
+    for (_, dir) in &pending {
+        watch::cancel(dir);
+    }
+    let stopped = async {
+        while pending
+            .iter()
+            .any(|(_, dir)| dir.exists() && !dir.join("exit.json").exists())
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), stopped)
+        .await
+        .is_ok()
+}
+
 /// Runs a worker until the process ends. `secure` is false only in
 /// standalone, where the master is this same process.
 pub(crate) async fn run(config: WorkerConfig, address: String, secure: bool) -> Result<()> {

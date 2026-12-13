@@ -1543,7 +1543,7 @@ impl Master {
             .map_err(|e| ApiError::bad_request(&e))?;
         let hash = dag.hash();
         let before = self.store.dag(&dag.name)?;
-        let paused = before.as_ref().is_some_and(|row| row.paused);
+        let paused = self.config.manual_only || before.as_ref().is_some_and(|row| row.paused);
         let had_row = before.as_ref().is_some_and(|row| row.next_fire.is_some());
         let next_fire = schedule
             .filter(|_| !paused)
@@ -1552,6 +1552,9 @@ impl Master {
         let new_version = self.store.transaction(|store| {
             let new_version =
                 store.apply_dag(&dag.name, &hash, yaml, &dag.structure(), now_ms())?;
+            if self.config.manual_only {
+                store.set_paused(&dag.name, true)?;
+            }
             // A row that is waiting for a run to end keeps its fire,
             // unless the definition changed.
             if next_fire.is_none() || new_version || !had_row {
@@ -1574,6 +1577,8 @@ impl Master {
             "name": dag.name,
             "hash": hash,
             "new_version": new_version,
+            "paused": paused,
+            "scheduled": dag.schedule.is_some(),
             "next_fire": self.store.dag(&dag.name)?.and_then(|row| row.next_fire),
         }))
     }
@@ -1812,6 +1817,9 @@ impl Master {
                         was: row.state.clone(),
                     };
                     let queued = serde_json::to_string(&queued).map_err(anyhow::Error::from)?;
+                    // Dropping a queued rerun restores the previous result. A
+                    // waiting client needs to distinguish that from a new one.
+                    let previous_attempts = self.store.attempt_count(&row.id)?;
                     self.store.queue_rerun(&row.id, &queued)?;
                     self.queued
                         .entry(dag)
@@ -1819,7 +1827,9 @@ impl Master {
                         .push_back(row.id.clone());
                     self.dirty = true;
                     info!("run {} of {} waits to run again", row.id, row.dag_name);
-                    return Ok(json!({ "id": row.id, "state": "queued" }));
+                    return Ok(json!({
+                        "id": row.id, "state": "queued", "previous_attempts": previous_attempts
+                    }));
                 }
             }
         }

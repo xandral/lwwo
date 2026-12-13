@@ -1,31 +1,35 @@
-# lwwo: status
+# Project status
 
-What is implemented and how it is verified, the known limitations, and what is put off. How the system works is in [design.md](design.md).
+lwwo is experimental. It runs workflows end to end on Linux and macOS.
+Production use and an independent security review are still outstanding.
+The [operating guide](operations.md) describes the trust model and recovery
+procedures. The [design](design.md) describes the implementation.
 
-## Implementation
+## What works today
 
-The project is implemented: both crates exist and work end to end. It has not yet been used in production.
-
-| Part | Status |
+| Area | Capabilities |
 | --- | --- |
-| Core (`lwwo-core`) | complete: graph, runs, retries, queue, worker selection, cron and time zones, timetable, engine, restore and rerun |
-| Master | complete: event loop, timer, SQLite, HTTP API, gRPC, logs |
-| Worker | complete: on-disk journal and one shim per task, processes on the host, cgroups, log shipping |
-| Security | complete: internal CA, tokens, mTLS, revocation, certificate renewal |
-| CLI and TUI | complete; the TUI also has a demo mode and its own tests |
-| Alerts | webhook for waiting tasks and failed runs |
-| Map and loop, metrics | not started: see "Roadmap" |
+| Local development | Offline validation, cron preview, foreground execution of one YAML file, terminal demo |
+| Scheduling | Dependencies, time zones, catch-up, overlap policies, retries, selective reruns |
+| Master | Event loop, SQLite persistence, HTTP API, gRPC dispatch, log storage, online backup |
+| Worker | Per-attempt journal, process supervision, timeouts, Linux cgroups and log shipping |
+| Operations | CLI and TUI, live logs, scriptable waits, worker drain, failure and placement webhooks |
+| Authentication | Internal certificate authority, API and join tokens, mutual TLS for workers, certificate renewal and revocation |
 
-Verification:
+## Verification
 
-- **Unit tests:** 159 in the core and 86 in the binary, 11 of which drive the TUI key by key.
-- **Simulations:** a week of hourly runs on unreliable workers, about one second each, reproducible for a given seed.
-- **End-to-end tests with real processes** (24): retries and logs; rerun; a rerun queued behind the active run; a rerun right after a cancel; a rerun on the current version across a master restart; a scheduled run that waited for a manual one, with the alarm armed after it; cancel and timeout on the whole process tree; queued runs; a worker spool over its limit while the master is down; scheduling; joining with a token; a lost worker; a master restart and a worker restart with no task run again; a killed shim; orphaned tasks stopped; a second master refused; alerts received by a local webhook; a DAG corrupted in the database that does not stop the master; a second worker on the same directory refused; revoked and expired tokens; a worker name that cannot be taken over; online backup; certificate renewal; a watched DAG directory.
-- **Linux in a container:** the same tests, plus timerfd and cgroups, which do not exist on macOS.
-- **Separate machines:** master, two workers and a client in separate containers on a Docker network: joining with a token, a worker cut off from the network, a master restart.
-- **The TUI on a separate machine:** the same layout, with workers of different sizes and labels, and the real TUI running on the client in a terminal whose screens are read as text: a sales ETL with parameters, a retry, a task bound to a label and a log of 20,000 lines; a timeout and a cancel; the runs, workers and DAGs screens, the detail of a run and the logs of each attempt; a run started from the TUI and its log followed live; a master restart and a stopped worker while the TUI is open.
+- **Core tests and simulations** exercise scheduling, retries and recovery with a deterministic clock. A simulation runs a week of hourly jobs on unreliable workers and can replay the same seed.
+- **CLI and terminal tests** check offline validation, schedule previews across daylight-saving changes, screen rendering and key sequences.
+- **Process tests** use temporary directories and loopback ports. They exercise the CSV example, retries, placement, failed and cancelled jobs, waiting on queued reruns, timeouts, master and worker restarts, bounded logs, alerts, authentication, backup and recovery.
+- **Additional Linux checks** cover timerfd and cgroups. Previous tests on a Docker network exercised a master, two workers and a client on separate containers, including a network partition, a master restart and a live terminal session.
 
-Measurements on the release binary, on a laptop:
+The [development commands](../README.md#development) run the workspace tests,
+lint checks and formatting checks. The process tests require permission to
+bind loopback sockets.
+
+## Measurements
+
+Earlier measurements from a release build on one laptop. Workload, hardware and storage affect these figures.
 
 | Measure | Value |
 | --- | --- |
@@ -51,17 +55,19 @@ Points where the implementation does less than [design.md](design.md) states.
 - [ ] **A worker cut off from the network keeps its tasks** (see "Surviving a worker restart"). Stopping them after `heartbeat_timeout` without contact with the master would also stop every task whenever the master is down for longer than that.
 
 - [ ] **Live log over half the limit:** while an attempt runs, `follow` shows its output only up to half of `max_per_attempt`; the kept end appears when the log is closed. Reading the `.tail` files while the attempt runs would remove the gap.
-- [ ] **Very long lines:** the shim holds one line in memory until its newline, so a task that writes gigabytes without a newline makes the shim use that much memory. Cutting lines at a fixed length would bound it.
+
+## Release priorities
+
+1. **Distribution.** Publish versioned Linux and macOS binaries with checksums and verify the examples from each unpacked archive.
+2. **Recovery.** Preserve retry budgets across restarts, cover interrupted credential renewal and exercise a full restore from backup.
+3. **Operational visibility.** Record skipped schedule occurrences, expose metrics and improve live access to large logs.
 
 ## Roadmap
-
-Put off on purpose, in no particular order.
 
 - [ ] Map and loop for agentic workflows. The implementation comes later, but the engine must account from the start for a graph that grows during the run.
 - [ ] Required parameters, without a default.
 - [ ] A compiled graph stored in the database, or a cache of the graphs of frequently scheduled DAGs: only if building from the YAML becomes a visible cost.
 - [ ] Triggers between DAGs: B starts when A ends.
-- [ ] Metrics for Prometheus.
 - [ ] Users and permissions for CLI and TUI.
 - [ ] Logs on S3 instead of the master's disk.
 - [ ] Memory-based scheduling, with evictions and task classes.
@@ -70,4 +76,4 @@ Put off on purpose, in no particular order.
 - [ ] Replaying a run step by step from the stored events of the core.
 - [ ] Simulating future runs with the core, a simulated clock and historical durations.
 - [ ] Reusable tasks, defined once and referenced from several DAGs.
-- [ ] Releases: static binaries for Linux x86\_64 and arm64, and a Docker image.
+- [ ] Static Linux builds for x86\_64 and arm64, and a Docker image.

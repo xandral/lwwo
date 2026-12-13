@@ -6,6 +6,7 @@ with its default and what it does.
 - [How settings are given](#how-settings-are-given)
 - [Master](#master)
 - [Worker](#worker)
+- [Local execution and validation](#local-execution-and-validation)
 - [Standalone](#standalone)
 - [Client: CLI and TUI](#client-cli-and-tui)
 - [DAG file](#dag-file)
@@ -24,8 +25,8 @@ flags. The last one wins. Every setting has one name in three spellings:
 
 - A flag takes its value as `--name=value` or `--name value`.
 - Lists are comma-separated in the environment and in flags: `--labels=big,gpu`.
-- An unknown setting is an error, in all three places: a typo never passes
-  silently.
+- Unknown flags and unknown keys in master and worker configuration files
+  are rejected. Only the listed environment variables are read.
 
 **Units**
 
@@ -162,13 +163,42 @@ slots = 8
 labels = ["big"]
 ```
 
+## Local execution and validation
+
+`lwwo check <file>... [--next N]` validates each file offline and prints
+the task dependencies. `N` ranges from 1 to 100. Times include the UTC
+offset for the DAG's time zone. The preview assumes UTC when the zone is
+absent. A deployed master can specify a different `default_timezone`.
+A file with an impossible calendar date reports no future occurrence.
+The command exits with an error if any file fails validation.
+
+`lwwo local <file>` executes one manual run. It uses built-in defaults,
+a private temporary data directory and authenticated listeners on loopback
+ports chosen by the system. It ignores the saved client, master and worker
+settings. Task commands run as the invoking user, inherit the environment
+described [below](#templates-and-variables) and have access to the host.
+
+| Option | Effect |
+| --- | --- |
+| `--param name=value` | Overrides a declared parameter. May be repeated. |
+| `--at 2026-10-01T03:00` | Sets the logical run time. An instant without an offset uses the DAG's time zone. |
+| `--slots N` | Sets the worker's capacity. Defaults to available CPU parallelism. |
+| `--label NAME` | Adds one local worker label. May be repeated. |
+
+The local worker must satisfy every task's labels and slot requirements.
+Each completed attempt prints its log. Successful runs exit with status 0.
+Ctrl-C or SIGTERM requests cancellation. Local tasks have a two-second
+termination grace period. The temporary directory is removed at the end,
+unless cleanup times out, in which case lwwo prints the retained path.
+
 ## Standalone
 
 `lwwo standalone [--config file.toml] [flags]` runs a master and a worker in
 one process, to try lwwo on one machine.
 
-- It reads the **master** settings, with two different defaults:
-  `[storage] data_dir = "./lwwo-data"` and `[api] auth = "none"`.
+- It reads the **master** settings. The data directory defaults to
+  `./lwwo-data`. The API requires `auth = "none"` and a loopback address.
+- If the worker exits, the standalone service exits too.
 - The worker's settings go in a `[worker]` section of the same file, as
   `LWWO_WORKER_*` variables, or as flags with the `worker-` prefix:
   `--worker-slots=4`.
@@ -178,8 +208,8 @@ one process, to try lwwo on one machine.
 
 ## Client: CLI and TUI
 
-Every other command (`lwwo apply`, `run`, `tui`, …) talks to the master's
-API and needs only two values.
+Commands for a running master (`lwwo apply`, `run`, `wait`, `tui` and
+others) use the HTTP API. The client reads two settings.
 
 | Setting | Environment | File `~/.config/lwwo/config.toml` | Default |
 | --- | --- | --- | --- |
@@ -190,8 +220,15 @@ The environment wins over the file. The token carries the fingerprint of the
 master's CA, so the client checks it is talking to the right master before
 sending anything; there is no certificate to install.
 
-`LWWO_LOG` sets the log level of any lwwo process (`error`, `warn`, `info`,
-`debug`).
+`LWWO_LOG` sets the log level for `master`, `worker` and `standalone`
+(`error`, `warn`, `info`, `debug`).
+
+`lwwo run` and `lwwo rerun` accept `--wait`. The initial ID and state
+go to stderr, followed by the final ID and state on stdout. `lwwo wait <run>`
+attaches to an existing run. All three waits accept `--timeout <duration>`
+and default to waiting indefinitely. A wait timeout or a disconnected
+client leaves the run under the master's control. A task's YAML `timeout`
+limits the command itself.
 
 ## DAG file
 

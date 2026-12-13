@@ -36,6 +36,8 @@ const INBOX: usize = 4_096;
 /// A master that is running.
 #[derive(Debug)]
 pub(crate) struct Running {
+    /// The API address, including the port chosen by the system.
+    pub(crate) api: SocketAddr,
     /// Where workers connect.
     pub(crate) workers: SocketAddr,
     /// Ends when the master stops, with the error that stopped it.
@@ -188,7 +190,7 @@ pub(crate) async fn start(config: MasterConfig, secure: bool) -> Result<Running>
         }
     });
     info!("master ready: API on {api}, workers on {workers}");
-    Ok(Running { workers, done })
+    Ok(Running { api, workers, done })
 }
 
 /// Applies every YAML file of `dir` when it appears or changes. Handy in

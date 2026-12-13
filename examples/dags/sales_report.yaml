@@ -1,0 +1,72 @@
+# A small, real file pipeline for a single machine or a shared filesystem.
+# From the repository root:
+#   reports="$(mktemp -d)"
+#   lwwo local examples/dags/sales_report.yaml \
+#     --param input="$PWD/examples/sales.csv" --param output="$reports"
+name: sales_report
+params:
+  input: /data/sales.csv
+  output: /data/reports
+
+defaults:
+  timeout: 1m
+  env:
+    REPORT_DIR: "{{ params.output }}/{{ run.id }}"
+    LC_ALL: C
+
+tasks:
+  validate:
+    run:
+      - sh
+      - -eu
+      - -c
+      - |
+        case "$LWWO_PARAM_INPUT" in /*) ;; *) echo "input must be an absolute path" >&2; exit 1 ;; esac
+        case "$LWWO_PARAM_OUTPUT" in /*) ;; *) echo "output must be an absolute path" >&2; exit 1 ;; esac
+        mkdir -p "$REPORT_DIR"
+        cd "$REPORT_DIR"
+        cp "$LWWO_PARAM_INPUT" sales.csv
+        awk -F, '
+          NR == 1 && $0 == "country,amount_cents" { next }
+          NR == 1 || NF != 2 || $1 !~ /^[A-Z][A-Z]$/ || $2 !~ /^[0-9]+$/ {
+            print "Invalid sale at line " NR > "/dev/stderr"
+            exit 1
+          }
+          END { if (NR < 2) { print "Expected a header and sales" > "/dev/stderr"; exit 1 } }
+        ' sales.csv
+
+  by_country:
+    needs: [validate]
+    run:
+      - sh
+      - -eu
+      - -c
+      - |
+        cd "$REPORT_DIR"
+        awk -F, 'NR > 1 { sum[$1] += $2 }
+          END { for (c in sum) printf "%s,%.0f\n", c, sum[c] }' sales.csv > countries.csv
+        sort countries.csv > sorted.csv
+
+  total:
+    needs: [validate]
+    run:
+      - sh
+      - -eu
+      - -c
+      - |
+        cd "$REPORT_DIR"
+        awk -F, 'NR > 1 { sum += $2 } END { printf "TOTAL,%.0f\n", sum }' sales.csv > total.csv
+
+  publish:
+    needs: [by_country, total]
+    run:
+      - sh
+      - -eu
+      - -c
+      - |
+        cd "$REPORT_DIR"
+        echo 'country,amount_cents' > report.tmp
+        cat sorted.csv total.csv >> report.tmp
+        mv report.tmp report.csv
+        cat report.csv
+        echo "Saved $REPORT_DIR/report.csv"

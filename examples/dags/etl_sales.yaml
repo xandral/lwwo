@@ -1,5 +1,8 @@
 # A small nightly ETL that runs anywhere: every task is a shell command.
 #
+#   lwwo local examples/dags/etl_sales.yaml --param country=FR
+#
+# To keep the schedule and the run history:
 #   lwwo standalone                      # in one terminal
 #   lwwo apply examples/dags/etl_sales.yaml
 #   lwwo run etl_sales --param country=FR
@@ -20,7 +23,7 @@ defaults:
 
 tasks:
   extract:
-    run: ["sh", "-c", "echo extracting {{ params.country }} for {{ run.date }}; sleep 2"]
+    run: [sh, -c, 'echo "extracting $LWWO_PARAM_COUNTRY for $LWWO_RUN_DATE" && sleep 2']
 
   clean:
     needs: [extract]

@@ -5,10 +5,12 @@
 //! The decisions are taken by the `lwwo-core` crate, which does no I/O;
 //! everything here carries them out: SQLite, gRPC, HTTP, processes.
 
+mod check;
 mod cli;
 mod client;
 mod config;
 mod dsl;
+mod local;
 mod master;
 mod proto;
 mod security;
@@ -25,16 +27,21 @@ mod worker;
 mod zone;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
-use tracing::error;
 
 use crate::client::Client;
 
 #[derive(Debug, Parser)]
-#[command(name = "lwwo", version, about = "Lightweight Workflow Orchestrator")]
+#[command(
+    name = "lwwo",
+    version,
+    about = "Run and schedule YAML workflows on one machine or a pool of workers",
+    after_help = "First steps:\n  lwwo check workflow.yaml --next 3\n  lwwo local workflow.yaml\n  lwwo tui --demo"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -55,6 +62,26 @@ struct Settings {
     options: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+struct Inputs {
+    /// Logical time of the run, such as 2026-10-01T03:00.
+    #[arg(long)]
+    at: Option<String>,
+    /// Override a declared parameter. May be repeated.
+    #[arg(long = "param", value_name = "NAME=VALUE")]
+    params: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct Wait {
+    /// Wait for completion and exit with an error on failure or cancellation.
+    #[arg(long)]
+    wait: bool,
+    /// Limit how long to wait, e.g. 5m. The run continues on timeout.
+    #[arg(long, requires = "wait", value_parser = util::parse_duration)]
+    timeout: Option<Duration>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the master.
@@ -69,6 +96,27 @@ enum Command {
     },
     /// Master and worker in one process, with data in ./lwwo-data.
     Standalone(Settings),
+    /// Validate DAG files and show their dependencies offline.
+    Check {
+        /// One or more YAML files.
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Preview 1 to 100 scheduled times. Defaults to UTC if the DAG omits its zone.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=100))]
+        next: Option<u8>,
+    },
+    /// Execute a trusted YAML file once locally and print each attempt's output.
+    Local {
+        file: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
+        /// Local worker capacity. Defaults to the number of available CPUs.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        slots: Option<u32>,
+        /// Offer a worker label on this machine. May be repeated.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
     /// Validate a DAG and save it as the current version.
     Apply {
         /// The YAML file of the DAG.
@@ -77,12 +125,17 @@ enum Command {
     /// Start a run by hand.
     Run {
         dag: String,
-        /// The instant of the run, such as 2026-10-01T03:00.
-        #[arg(long)]
-        at: Option<String>,
-        /// A parameter declared in the DAG, as name=value.
-        #[arg(long = "param", value_name = "NAME=VALUE")]
-        params: Vec<String>,
+        #[command(flatten)]
+        inputs: Inputs,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Wait for an existing run. Exit successfully only if it succeeds.
+    Wait {
+        run: String,
+        /// Limit how long to wait, e.g. 5m. The run continues on timeout.
+        #[arg(long, value_parser = util::parse_duration)]
+        timeout: Option<Duration>,
     },
     /// Open the terminal interface.
     Tui {
@@ -134,6 +187,8 @@ enum Command {
         /// Use the current version of the DAG, if its tasks are the same.
         #[arg(long)]
         current: bool,
+        #[command(flatten)]
+        wait: Wait,
     },
     /// Stop the schedule of a DAG.
     Pause { dag: String },
@@ -248,12 +303,10 @@ async fn serve(command: Command) -> Result<()> {
             config.workers.listen = ([127, 0, 0, 1], 0).into();
             let running = master::start(config, false).await?;
             let address = running.workers.to_string();
-            tokio::spawn(async move {
-                if let Err(error) = worker::run(worker, address, false).await {
-                    error!("the worker stopped: {error:#}");
-                }
-            });
-            until_stopped(running.done).await
+            tokio::select! {
+                stopped = worker::run(worker, address, false) => stopped.context("the standalone worker stopped"),
+                stopped = until_stopped(running.done) => stopped,
+            }
         }
         Command::Worker { settings, .. } => {
             let config = config::load_worker(settings.config.as_deref(), &settings.options, &env)?;
@@ -274,7 +327,11 @@ async fn ask(command: Command) -> Result<()> {
     let client = Client::connect(&config::load_client(&env)?).await?;
     match command {
         Command::Apply { file } => cli::apply(&client, &file).await,
-        Command::Run { dag, at, params } => cli::run(&client, &dag, at.as_deref(), &params).await,
+        Command::Run { dag, inputs, wait } => {
+            let started = cli::trigger(&client, &dag, &inputs).await?;
+            cli::started(&client, &started, wait).await
+        }
+        Command::Wait { run, timeout } => cli::wait(&client, &run, timeout, None).await,
         Command::Tui { .. } => tui::run(client).await,
         Command::Token { kind } => {
             let body = match kind {
@@ -314,11 +371,11 @@ async fn ask(command: Command) -> Result<()> {
             only,
             all,
             current,
+            wait,
         } => {
             let body = json!({ "task": task, "only": only, "all": all, "current": current });
             let answer = client.post(&format!("/runs/{run}/rerun"), &body).await?;
-            cli::done(&answer, &["id", "state"]);
-            Ok(())
+            cli::started(&client, &answer, wait).await
         }
         Command::Pause { dag } => {
             client
@@ -385,8 +442,10 @@ async fn ask(command: Command) -> Result<()> {
         Command::Master(_)
         | Command::Standalone(_)
         | Command::Worker { .. }
+        | Command::Check { .. }
+        | Command::Local { .. }
         | Command::Shim { .. } => {
-            unreachable!("the long-running commands do not come here")
+            unreachable!("only API clients come here")
         }
     }
 }
@@ -409,6 +468,16 @@ async fn main() {
     }
     let result = if let Command::Shim { dir } = &cli.command {
         worker::shim::run(dir).await
+    } else if let Command::Check { files, next } = &cli.command {
+        check::files(files, next.unwrap_or_default())
+    } else if let Command::Local {
+        file,
+        inputs,
+        slots,
+        labels,
+    } = cli.command
+    {
+        local::run(&file, &inputs, slots, labels).await
     } else if matches!(cli.command, Command::Tui { demo: true }) {
         tui::run_demo()
     } else if serving {

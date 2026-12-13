@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Pid, Signal, kill_process_group};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
@@ -29,6 +29,10 @@ use crate::util::now_ms;
 
 /// How often the shim looks for a request to stop.
 const LOOK_EVERY: Duration = Duration::from_millis(300);
+
+/// Bound both the input waiting for a newline and the backlog on a slow disk.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const QUEUED_LINES: usize = 32;
 
 /// Why a task is stopped before it ends by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,36 +46,60 @@ enum Stop {
 }
 
 /// Where the output of an attempt goes: the spool in its journal, which
-/// the worker sends to the master. One line of output is one line of the
-/// spool: milliseconds, stream (`O`ut, `E`rr or `S`ystem) and text.
+/// the worker sends to the master. Each record holds milliseconds, stream
+/// (`O`ut, `E`rr or `S`ystem) and text.
 #[derive(Debug, Clone)]
 struct Output {
-    lines: mpsc::UnboundedSender<String>,
+    lines: mpsc::Sender<String>,
 }
 
 impl Output {
-    fn line(&self, stream: char, text: &str) {
-        let _ = self.lines.send(format!("{}\t{stream}\t{text}\n", now_ms()));
+    async fn line(&self, stream: char, text: &str) {
+        let line = format!("{}\t{stream}\t{text}\n", now_ms());
+        let _ = self.lines.send(line).await;
     }
 
     /// A line from lwwo itself, not from the task.
-    fn system(&self, text: &str) {
-        self.line('S', text);
+    async fn system(&self, text: &str) {
+        self.line('S', text).await;
     }
 }
 
-/// Copies the lines of a pipe to the output.
+/// Copies lines to the spool, splitting long ones even if the task never
+/// writes a newline. Two bytes of lookahead leave room for a final CRLF.
 async fn copy_lines(pipe: impl AsyncRead + Unpin, stream: char, output: Output) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&line);
-                output.line(stream, text.trim_end_matches(['\n', '\r']));
+        let room = MAX_LINE_BYTES + 2 - line.len();
+        let mut part = (&mut reader).take(room as u64);
+        let Ok(read) = part.read_until(b'\n', &mut line).await else {
+            return;
+        };
+        if line.is_empty() {
+            return;
+        }
+        let complete = read < room || line.ends_with(b"\n");
+        if complete {
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
             }
+        }
+        if line.len() > MAX_LINE_BYTES {
+            // A UTF-8 character can have up to three continuation bytes
+            // (10xxxxxx). Longer runs are malformed, so split at the limit.
+            let end = (MAX_LINE_BYTES - 3..=MAX_LINE_BYTES)
+                .rev()
+                .find(|&at| line[at] & 0xc0 != 0x80)
+                .unwrap_or(MAX_LINE_BYTES);
+            output
+                .line(stream, &String::from_utf8_lossy(&line[..end]))
+                .await;
+            line.drain(..end);
+        }
+        if complete {
+            output.line(stream, &String::from_utf8_lossy(&line)).await;
+            line.clear();
         }
     }
 }
@@ -196,7 +224,7 @@ struct End {
 }
 
 impl End {
-    fn stopped(reason: Stop, output: &Output) -> Self {
+    async fn stopped(reason: Stop, output: &Output) -> Self {
         let (outcome, said, error) = match reason {
             Stop::Timeout => ("timeout", "timeout: stopping the task", ""),
             Stop::Cancelled => ("cancelled", "cancelled: stopping the task", ""),
@@ -206,7 +234,7 @@ impl End {
                 "the worker was away for longer than the heartbeat timeout",
             ),
         };
-        output.system(said);
+        output.system(said).await;
         Self {
             outcome,
             exit_code: None,
@@ -275,8 +303,11 @@ async fn attempt(
             }
         }
         reason = stopped(stop_rx) => {
-            let end = End::stopped(reason, output);
-            stop(spec, &mut child, &cgroup).await;
+            // A full log queue must never delay stopping the process.
+            let (end, ()) = tokio::join!(
+                End::stopped(reason, output),
+                stop(spec, &mut child, &cgroup)
+            );
             end
         }
     };
@@ -306,7 +337,7 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
     let started_at = now_ms();
 
     // One writer for the log, fed by stdout, stderr and lwwo itself.
-    let (lines, mut written) = mpsc::unbounded_channel::<String>();
+    let (lines, mut written) = mpsc::channel(QUEUED_LINES);
     let output = Output { lines };
     let mut log = Writer::new(dir, spec.log_max);
     // Plain file writes, on a thread of their own.
@@ -325,18 +356,19 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
         started_at,
         stop_tx,
     ));
-    let end = attempt(&spec, dir, &output, &mut stop_rx)
-        .await
-        .unwrap_or_else(|error| {
+    let end = match attempt(&spec, dir, &output, &mut stop_rx).await {
+        Ok(end) => end,
+        Err(error) => {
             let error = format!("{error:#}");
-            output.system(&error);
+            output.system(&error).await;
             End {
                 outcome: "failed",
                 exit_code: None,
                 peak_memory: None,
                 error,
             }
-        });
+        }
+    };
     watcher.abort();
     let _ = tokio::fs::remove_dir_all(&spec.workdir).await;
 
@@ -355,4 +387,84 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
             error: end.error,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    fn text(record: &str, stream: char) -> &str {
+        let (timestamp, line) = record.split_once('\t').unwrap();
+        assert!(timestamp.parse::<i64>().is_ok());
+        line.strip_prefix(stream)
+            .unwrap()
+            .strip_prefix('\t')
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap()
+    }
+
+    async fn capture(input: &[u8]) -> Vec<String> {
+        let (lines, mut records) = mpsc::channel::<String>(1);
+        let collect = async {
+            let mut result = Vec::new();
+            while let Some(record) = records.recv().await {
+                result.push(text(&record, 'E').to_owned());
+            }
+            result
+        };
+        let ((), result) = tokio::join!(copy_lines(input, 'E', Output { lines }), collect);
+        result
+    }
+
+    #[tokio::test]
+    async fn pipe_preserves_lines_and_replaces_invalid_utf8() {
+        assert!(capture(b"").await.is_empty());
+        assert_eq!(
+            capture(b"\nabc\tdef\r\n\xff\nlast").await,
+            ["", "abc\tdef", "\u{fffd}", "last"]
+        );
+        let full = "a".repeat(MAX_LINE_BYTES);
+        let input = format!("{full}\r\n{full}\n{full}x\n{full}y");
+        assert_eq!(
+            capture(input.as_bytes()).await,
+            [full.as_str(), &full, &full, "x", &full, "y"]
+        );
+    }
+
+    #[tokio::test]
+    async fn long_lines_split_between_characters() {
+        for before in 1..=3 {
+            let prefix = "a".repeat(MAX_LINE_BYTES - before);
+            let input = format!("{prefix}🦀end\nnext\n");
+            assert_eq!(
+                capture(input.as_bytes()).await,
+                [prefix.as_str(), "🦀end", "next"]
+            );
+        }
+        let input = "日".repeat(MAX_LINE_BYTES * 12);
+        let parts = capture(input.as_bytes()).await;
+        assert!(parts.iter().all(|part| part.len() <= MAX_LINE_BYTES));
+        assert_eq!(parts.concat(), input);
+    }
+
+    #[tokio::test]
+    async fn output_reaches_the_spool_before_a_newline_or_eof() {
+        let (mut task, pipe) = tokio::io::duplex(128);
+        let (lines, mut records) = mpsc::channel(1);
+        let reader = tokio::spawn(copy_lines(pipe, 'O', Output { lines }));
+        let full = "x".repeat(MAX_LINE_BYTES);
+        task.write_all(full.as_bytes()).await.unwrap();
+        task.write_all(b"yz").await.unwrap();
+        let record = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(text(&record, 'O'), full);
+        drop(task);
+        reader.await.unwrap();
+        assert_eq!(text(&records.recv().await.unwrap(), 'O'), "yz");
+    }
 }

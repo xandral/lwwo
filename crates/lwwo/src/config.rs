@@ -244,6 +244,9 @@ pub(crate) struct AlertsConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct MasterConfig {
+    /// The private master of `lwwo local` applies every DAG paused.
+    #[serde(skip)]
+    pub(crate) manual_only: bool,
     pub(crate) api: ApiConfig,
     pub(crate) workers: WorkersConfig,
     pub(crate) storage: StorageConfig,
@@ -588,6 +591,9 @@ pub(crate) fn load_master(
     }
 
     if standalone {
+        if master.api.auth == Auth::Token {
+            bail!("standalone runs without API tokens. Use `lwwo master` for token authentication");
+        }
         override_worker(&mut worker, env, &mut flags, "worker_")?;
         worker.entry("data_dir").or_insert_with(|| {
             Value::String(master.storage.data_dir.join("worker").display().to_string())
@@ -749,6 +755,14 @@ mod tests {
             "--workers-heartbeat_timeout=5s",
         ]);
         assert!(load_master(None, &fine, false, &no_env).is_ok());
+    }
+
+    #[test]
+    fn standalone_rejects_token_authentication() {
+        let token = flags(&["--api-auth=token"]);
+        let error = load_master(None, &token, true, &no_env).unwrap_err();
+        assert!(error.to_string().contains("lwwo master"), "{error}");
+        assert!(load_master(None, &token, false, &no_env).is_ok());
     }
 
     #[test]

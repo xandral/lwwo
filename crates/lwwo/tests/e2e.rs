@@ -113,8 +113,8 @@ impl Lab {
         process
     }
 
-    /// Runs a client command and returns its output, or its error.
-    fn try_cli(&self, args: &[&str]) -> Result<String, String> {
+    /// Points a client at this lab, independent of the user's saved settings.
+    fn client(&self, args: &[&str]) -> Command {
         let mut command = Command::new(LWWO);
         command
             .args(args)
@@ -125,7 +125,12 @@ impl Lab {
         if let Some(token) = &self.token {
             command.env("LWWO_TOKEN", token);
         }
-        let output = command.output().unwrap();
+        command
+    }
+
+    /// Runs a client command and returns its output, or its error.
+    fn try_cli(&self, args: &[&str]) -> Result<String, String> {
+        let output = self.client(args).output().unwrap();
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -262,6 +267,212 @@ fn journal_is_empty(worker_data: &Path) -> bool {
 
 fn path_text(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+#[test]
+fn local_runs_the_report_example_in_isolation() {
+    let lab = Lab::new("local-report");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dag = examples.join("dags/sales_report.yaml");
+    let reports = lab.dir.join("test reports");
+    let printed = lab.cli(&[
+        "local",
+        path_text(&dag),
+        "--param",
+        &format!("input={}", examples.join("sales.csv").display()),
+        "--param",
+        &format!("output={}", reports.display()),
+    ]);
+    let id = printed.split_whitespace().nth(1).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(reports.join(id).join("report.csv")).unwrap(),
+        "country,amount_cents\nDE,1100\nFR,1050\nIT,1850\nTOTAL,4000\n"
+    );
+    assert!(printed.contains("TOTAL,4000"));
+    assert!(printed.ends_with("sales_report: success\n"));
+    assert!(!lab.dir.join("lwwo-data").exists());
+}
+
+#[test]
+fn local_checks_placement_and_prints_each_attempt_once() {
+    let lab = Lab::new("local-retry");
+    let file = lab.dir.join("job.yaml");
+    std::fs::write(
+        &file,
+        r#"
+name: job
+schedule: '* * * * *'
+tasks:
+  retry:
+    slots: 2
+    labels: [test]
+    retries: 1
+    retry_delay: 10ms
+    run: [sh, -c, 'echo "$LWWO_RUN_DATE/$LWWO_ATTEMPT $1" && test "$LWWO_ATTEMPT" -ge 2', sh, 1.00]
+"#,
+    )
+    .unwrap();
+    let args = ["local", "job.yaml", "--slots", "1"];
+    assert!(lab.try_cli(&args).unwrap_err().contains("needs 2 slots"));
+    let args = ["local", "job.yaml", "--slots", "2"];
+    assert!(lab.try_cli(&args).unwrap_err().contains("--label test"));
+    let printed = lab.cli(&[
+        "local",
+        "job.yaml",
+        "--slots",
+        "2",
+        "--label",
+        "test",
+        "--at",
+        "2026-02-14T05:30",
+    ]);
+    assert_eq!(printed.matches("2026-02-14/1 1.00").count(), 1);
+    assert_eq!(printed.matches("2026-02-14/2 1.00").count(), 1);
+    assert!(printed.ends_with("job: success\n"));
+    std::fs::write(&file, "name: bad\ntasks:\n  fail: {run: ['false']}").unwrap();
+    assert!(
+        lab.try_cli(&["local", "job.yaml"])
+            .unwrap_err()
+            .contains("bad: failed")
+    );
+}
+
+#[test]
+fn interrupting_local_stops_its_task_before_removing_the_journal() {
+    let lab = Lab::new("local-interrupt");
+    let pid = lab.dir.join("task.pid");
+    std::fs::write(
+        lab.dir.join("job.yaml"),
+        format!(
+            "name: job\ntasks:\n  slow:\n    run: [sh, -c, 'echo $$ > \"{}\" && exec sleep 120']\n",
+            pid.display()
+        ),
+    )
+    .unwrap();
+    let mut local = lab.spawn("local.log", &["local", "job.yaml"]);
+    lab.wait_for("the local task", || pid.exists() && alive(&pid));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &local.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    lab.wait_for("local to exit", || local.0.try_wait().unwrap().is_some());
+    assert!(!local.0.wait().unwrap().success());
+    assert!(!alive(&pid), "the local task is still running");
+    assert!(
+        lab.logs().contains("local run interrupted"),
+        "{}",
+        lab.logs()
+    );
+}
+
+#[test]
+fn waiting_returns_the_result_and_a_client_timeout_leaves_the_run_alive() {
+    let lab = Lab::new("wait");
+    let _master = lab.standalone(&[]);
+    lab.apply("name: quick\ntasks:\n  work: {run: ['true']}");
+    let result = lab.cli(&["run", "quick", "--wait", "--timeout", "20s"]);
+    let id = result.split_whitespace().next().unwrap();
+    assert_eq!(result, format!("{id} success\n"));
+    assert_eq!(lab.cli(&["wait", &id[..16], "--timeout", "10s"]), result);
+    assert_eq!(
+        lab.cli(&["rerun", id, "--all", "--wait", "--timeout", "20s"]),
+        result
+    );
+
+    lab.apply("name: broken\ntasks:\n  work: {run: ['false']}");
+    let error = lab
+        .try_cli(&["run", "broken", "--wait", "--timeout", "20s"])
+        .unwrap_err();
+    assert!(
+        error.contains("lwwo logs") && error.contains("work"),
+        "{error}"
+    );
+
+    lab.apply("name: stuck\ntasks:\n  work: {labels: [missing], run: ['true']}");
+    let stuck = lab.run("stuck", &[]);
+    let error = lab
+        .try_cli(&["wait", &stuck, "--timeout", "50ms"])
+        .unwrap_err();
+    assert!(
+        error.contains("timed out") && error.contains(&stuck),
+        "{error}"
+    );
+    assert_eq!(lab.run_state(&stuck), "running");
+    lab.cli(&["cancel", &stuck]);
+    assert!(
+        lab.try_cli(&["wait", &stuck, "--timeout", "10s"])
+            .unwrap_err()
+            .contains("cancelled")
+    );
+}
+
+#[test]
+fn cancelling_a_queued_rerun_cannot_report_the_previous_success() {
+    let lab = Lab::new("wait-rerun");
+    let _master = lab.standalone(&[]);
+    lab.apply("name: job\ntasks:\n  task: {run: ['true']}");
+    let run = lab.run("job", &[]);
+    assert_eq!(lab.finished(&run), "success");
+    lab.apply("name: job\ntasks:\n  task: {labels: [missing], run: ['true']}");
+    let active = lab.run("job", &[]);
+    let mut waiting = Process(
+        lab.client(&["rerun", &run, "--all", "--wait", "--timeout", "20s"])
+            .stderr(std::fs::File::create(lab.dir.join("wait.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    lab.wait_for("the rerun to queue", || lab.run_state(&run) == "queued");
+    lab.cli(&["cancel", &run]);
+    assert!(!waiting.0.wait().unwrap().success());
+    assert!(lab.logs().contains("did not start"), "{}", lab.logs());
+    assert_eq!(lab.run_state(&run), "success");
+    lab.cli(&["cancel", &active]);
+}
+
+#[test]
+fn applying_a_paused_schedule_reports_how_to_resume_it() {
+    let lab = Lab::new("paused-apply");
+    let _master = lab.standalone(&[]);
+    lab.apply("name: daily\nschedule: '0 4 * * *'\ntasks:\n  work: {run: ['true']}");
+    lab.cli(&["pause", "daily"]);
+    assert!(
+        lab.cli(&["apply", "dag.yaml"])
+            .contains("lwwo resume daily")
+    );
+    lab.cli(&["resume", "daily"]);
+    assert!(lab.cli(&["apply", "dag.yaml"]).contains("next run:"));
+    std::fs::write(
+        lab.dir.join("dag.yaml"),
+        "name: never\nschedule: '0 0 31 2 *'\ntasks:\n  work: {run: ['true']}",
+    )
+    .unwrap();
+    assert!(
+        lab.cli(&["apply", "dag.yaml"])
+            .contains("no future occurrence")
+    );
+}
+
+#[test]
+fn standalone_exits_if_the_worker_cannot_start() {
+    let lab = Lab::new("standalone-worker-error");
+    let mut p = lab.spawn(
+        "standalone.log",
+        &[
+            "standalone",
+            "--api-listen=127.0.0.1:0",
+            "--worker-data-dir=./lwwo-data",
+        ],
+    );
+    lab.wait_for("standalone to exit", || p.0.try_wait().unwrap().is_some());
+    assert!(!p.0.wait().unwrap().success());
+    assert!(
+        lab.logs().contains("the standalone worker stopped"),
+        "{}",
+        lab.logs()
+    );
 }
 
 #[test]

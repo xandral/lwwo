@@ -4,10 +4,11 @@ description = "Decision core of lwwo: pure logic, no I/O"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [lints]
 workspace = true
 
-# No dependencies: adding one is a design decision (see the spec, "La guardia sul core").
+# Dependency policy: see "Guarding the core" in docs/design.md.
 [dependencies]
