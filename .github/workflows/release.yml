@@ -75,9 +75,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler musl-tools
           rustup target add "$TARGET"
-      - name: Prepare macOS
+      - name: Install the universal macOS protoc binary
         if: runner.os == 'macOS'
-        run: command -v protoc || brew install protobuf
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Homebrew builds protobuf from source on Intel Macs.
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 \
+            https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-osx-universal_binary.zip \
+            -o protoc.zip
+          echo '9c27aebb44c537f5627cc13c9c1c6bc0e34ecfefc6e4d79b19764afb8302d95b  protoc.zip' | shasum -a 256 -c -
+          unzip -q protoc.zip bin/protoc -d protobuf
+          protobuf/bin/protoc --version
+          echo "PROTOC=$RUNNER_TEMP/protobuf/bin/protoc" >> "$GITHUB_ENV"
       - run: make test-dist
       - name: Verify static Linux linking
         if: runner.os == 'Linux'
