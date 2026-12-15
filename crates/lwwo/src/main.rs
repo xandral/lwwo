@@ -40,7 +40,7 @@ use crate::client::Client;
     name = "lwwo",
     version,
     about = "Run and schedule YAML workflows on one machine or a pool of workers",
-    after_help = "First steps:\n  lwwo check workflow.yaml --next 3\n  lwwo local workflow.yaml\n  lwwo tui --demo"
+    after_help = "First workflow (no server setup):\n  lwwo init\n  lwwo check hello.yaml\n  lwwo local hello.yaml --param name=Ada\n\nExplore the terminal UI:\n  lwwo tui --demo"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -84,18 +84,12 @@ struct Wait {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the master.
-    Master(Settings),
-    /// Start a worker, or remove one from the master.
-    #[command(args_conflicts_with_subcommands = true)]
-    Worker {
-        #[command(subcommand)]
-        action: Option<WorkerAction>,
-        #[command(flatten)]
-        settings: Settings,
+    /// Create a sample workflow without overwriting an existing file.
+    Init {
+        /// Destination for the two-task example.
+        #[arg(default_value = "hello.yaml")]
+        file: PathBuf,
     },
-    /// Master and worker in one process, with data in ./lwwo-data.
-    Standalone(Settings),
     /// Validate DAG files and show their dependencies offline.
     Check {
         /// One or more YAML files.
@@ -116,6 +110,18 @@ enum Command {
         /// Offer a worker label on this machine. May be repeated.
         #[arg(long = "label")]
         labels: Vec<String>,
+    },
+    /// Master and worker in one process, with data in ./lwwo-data.
+    Standalone(Settings),
+    /// Start the master.
+    Master(Settings),
+    /// Start a worker, or remove one from the master.
+    #[command(args_conflicts_with_subcommands = true)]
+    Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
+        #[command(flatten)]
+        settings: Settings,
     },
     /// Validate a DAG and save it as the current version.
     Apply {
@@ -442,6 +448,7 @@ async fn ask(command: Command) -> Result<()> {
         Command::Master(_)
         | Command::Standalone(_)
         | Command::Worker { .. }
+        | Command::Init { .. }
         | Command::Check { .. }
         | Command::Local { .. }
         | Command::Shim { .. } => {
@@ -468,6 +475,8 @@ async fn main() {
     }
     let result = if let Command::Shim { dir } = &cli.command {
         worker::shim::run(dir).await
+    } else if let Command::Init { file } = &cli.command {
+        cli::init(file)
     } else if let Command::Check { files, next } = &cli.command {
         check::files(files, next.unwrap_or_default())
     } else if let Command::Local {

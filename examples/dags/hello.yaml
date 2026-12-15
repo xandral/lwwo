@@ -1,0 +1,12 @@
+# Run once with: lwwo local hello.yaml --param name=Ada
+# This workflow has no schedule. Each run starts on request.
+name: hello
+params:
+  name: world
+
+tasks:
+  greet:
+    run: [echo, "Hello, {{ params.name }}!"]
+  finish:
+    needs: [greet]
+    run: [echo, "Run {{ run.id }} finished greeting {{ params.name }}."]

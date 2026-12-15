@@ -1,4 +1,4 @@
-//! The commands that talk to a running master and print what it says.
+//! Command line actions and formatting of replies from the master.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -11,6 +11,26 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, LogLine};
 use crate::util::{format_local, format_span, now_ms};
+
+/// Carries the first workflow inside the binary, even on an offline host.
+pub(crate) fn init(path: &Path) -> Result<()> {
+    let mut file = match std::fs::File::create_new(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "{} already exists. Choose another file with `lwwo init <file>`",
+                path.display()
+            );
+        }
+        result => result.with_context(|| format!("cannot create {}", path.display()))?,
+    };
+    file.write_all(include_bytes!("../../../examples/dags/hello.yaml"))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    println!("Created {}", path.display());
+    if path == Path::new("hello.yaml") {
+        println!("  lwwo check hello.yaml\n  lwwo local hello.yaml --param name=Ada");
+    }
+    Ok(())
+}
 
 /// Prints rows as a table with aligned columns.
 fn table(header: &[&str], rows: &[Vec<String>]) {

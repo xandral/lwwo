@@ -1,5 +1,8 @@
 target/
 /lwwo-data
-# Local only: test scripts and CI workflows are not published.
+# Keep local helpers and private workflows out of release sources.
 /scripts/
-/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/release.yml

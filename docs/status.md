@@ -9,7 +9,8 @@ procedures. The [design](design.md) describes the implementation.
 
 | Area | Capabilities |
 | --- | --- |
-| Local development | Offline validation, cron preview, foreground execution of one YAML file, terminal demo |
+| Installation | Native archives, SHA-256 verification, version selection and [offline installation](installation.md#install-offline) |
+| Local development | A built-in starter workflow, offline validation, cron preview, foreground execution of one YAML file, terminal demo |
 | Scheduling | Dependencies, time zones, catch-up, overlap policies, retries, selective reruns |
 | Master | Event loop, SQLite persistence, HTTP API, gRPC dispatch, log storage, online backup |
 | Worker | Per-attempt journal, process supervision, timeouts, Linux cgroups and log shipping |
@@ -20,6 +21,7 @@ procedures. The [design](design.md) describes the implementation.
 
 - **Core tests and simulations** exercise scheduling, retries and recovery with a deterministic clock. A simulation runs a week of hourly jobs on unreliable workers and can replay the same seed.
 - **CLI and terminal tests** check offline validation, schedule previews across daylight-saving changes, screen rendering and key sequences.
+- **Distribution checks** exercise platform selection, checksum rejection and safe replacement. `make test-dist` also installs the native archive and runs the three examples in a temporary directory. [Release procedure](releases.md)
 - **Process tests** use temporary directories and loopback ports. They exercise the CSV example, retries, placement, failed and cancelled jobs, waiting on queued reruns, timeouts, master and worker restarts, bounded logs, alerts, authentication, backup and recovery.
 - **Additional Linux checks** cover timerfd and cgroups. Previous tests on a Docker network exercised a master, two workers and a client on separate containers, including a network partition, a master restart and a live terminal session.
 
@@ -58,7 +60,7 @@ Points where the implementation does less than [design.md](design.md) states.
 
 ## Release priorities
 
-1. **Distribution.** Publish versioned Linux and macOS binaries with checksums and verify the examples from each unpacked archive.
+1. **Distribution.** Verify installation from each published release and add publisher signatures for the packages.
 2. **Recovery.** Preserve retry budgets across restarts, cover interrupted credential renewal and exercise a full restore from backup.
 3. **Operational visibility.** Record skipped schedule occurrences, expose metrics and improve live access to large logs.
 
@@ -76,4 +78,4 @@ Points where the implementation does less than [design.md](design.md) states.
 - [ ] Replaying a run step by step from the stored events of the core.
 - [ ] Simulating future runs with the core, a simulated clock and historical durations.
 - [ ] Reusable tasks, defined once and referenced from several DAGs.
-- [ ] Static Linux builds for x86\_64 and arm64, and a Docker image.
+- [ ] A Docker image.

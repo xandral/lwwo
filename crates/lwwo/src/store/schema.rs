@@ -143,10 +143,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 8);
-        let problem: Option<String> = conn
-            .query_row("SELECT problem FROM dag_runs LIMIT 1", [], |r| r.get(0))
-            .unwrap_or(None);
-        assert_eq!(problem, None, "the column of version 2 is there");
+        conn.prepare("SELECT problem, rerun FROM dag_runs").unwrap();
+    }
+
+    #[test]
+    fn upgrading_an_older_database_keeps_the_run_history() {
+        for old in [1, 2] {
+            let conn = Connection::open_in_memory().unwrap();
+            for migration in &MIGRATIONS[..old] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.pragma_update(None, "user_version", old).unwrap();
+            conn.execute_batch(
+                "INSERT INTO dags(name, created_at) VALUES ('sales', 1);
+                 INSERT INTO dag_versions VALUES ('hash', 'sales', 'yaml', 'graph', 1);
+                 INSERT INTO dag_runs(id, dag_name, version_hash, logical_time, trigger,
+                                      params, state, created_at, finished_at)
+                 VALUES ('run', 'sales', 'hash', 2, 'manual', '{}', 'failed', 2, 3);",
+            )
+            .unwrap();
+            if old == 2 {
+                conn.execute("UPDATE dag_runs SET problem = 'original error'", [])
+                    .unwrap();
+            }
+
+            migrate(&conn).unwrap();
+            let row: (String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT state, problem, rerun FROM dag_runs WHERE id = 'run'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(row.0, "failed");
+            assert_eq!(row.1.as_deref(), (old == 2).then_some("original error"));
+            assert_eq!(row.2, None);
+        }
     }
 
     #[test]

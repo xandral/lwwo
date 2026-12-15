@@ -5,6 +5,9 @@ disk. The master schedules tasks and pushes them to connected workers. Each
 worker starts commands as its own operating system user. The CLI and terminal
 interface both use the master's HTTP API.
 
+The [installation guide](installation.md) covers the binary packages,
+pinning a version and [upgrading a service](installation.md#upgrade-and-rollback).
+
 ## Single machine
 
 On a personal development machine, `lwwo standalone` starts both services.

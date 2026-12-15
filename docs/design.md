@@ -721,7 +721,7 @@ The cost is small: the key is the hash, so applying the same file again adds no 
 - **Durability.** SQLite runs in WAL mode with `synchronous=NORMAL`. A crash of the master loses nothing; a power loss can lose the last transactions, and in the worst case a task runs again. With `durability = "full"` nothing is lost, at the cost of slower writes.
 - **Cleanup.** Deleting a run cascades to its tasks and attempts. Once a day the runs that finished more than `retention` ago (30 days by default) are deleted, with their logs and the versions no longer referenced.
 - **Backup.** `lwwo backup` writes a consistent copy with `VACUUM INTO` while the master runs. The caller chooses a name, never a path: copies are written only to `[storage] backup_dir`, so an API token is not sufficient to make the master write to an arbitrary location. The copy uses its own read-only connection on a separate thread, and the event loop is not blocked. Continuous replication to another machine is possible with Litestream (not yet verified).
-- **Schema version.** It is stored in `PRAGMA user_version`, and migrations are embedded in the binary. Version 2 adds `dag_runs.problem`.
+- **Schema version.** It is stored in `PRAGMA user_version`, and migrations are embedded in the binary. Version 2 adds `dag_runs.problem`. Version 3 adds `dag_runs.rerun`.
 - **Not stored:** the compiled graph, which is rebuilt from the YAML when a run starts, and backfills, which are manual runs with `--at`.
 
 ## Configuration
@@ -791,6 +791,7 @@ CLI, TUI and scripts use only this API. Each request becomes a message to the ma
 | `lwwo master --config master.toml` | starts the master |
 | `lwwo worker --config worker.toml` | starts a worker |
 | `lwwo standalone` | runs master and worker in one process, with data in `./lwwo-data` and the API on `127.0.0.1:7070` without a token; accepts the master's settings, plus the worker's in a `[worker]` section |
+| `lwwo init [file]` | writes the embedded two-task workflow to a new file, defaulting to `hello.yaml`, without contacting a master or scheduling a run |
 | `lwwo check <file>... [--next N]` | validates all files offline and lists dependencies, optionally previewing 1 to 100 future cron occurrences with the DAG's time zone or UTC |
 | `lwwo local <file>` | runs a YAML file once locally with optional `--at`, `--param`, `--slots` and repeatable `--label` |
 | `lwwo tui` | opens the TUI; with `--demo`, on sample data without a master |

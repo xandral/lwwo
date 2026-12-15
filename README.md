@@ -5,6 +5,7 @@
 <p align="center"><strong>DAGs without the drag.</strong><br>
 A lightweight workflow orchestrator with scheduling, retries and live logs in one binary.</p>
 <p align="center">
+  <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#a-report-from-real-files">Example pipeline</a> ·
   <a href="docs/operations.md">Operations</a> ·
@@ -27,37 +28,48 @@ mutual TLS.
 
 **Experimental** · Linux and macOS · [MIT](LICENSE) · [Test coverage and known limits](docs/status.md)
 
+## Install
+
+The installer selects the [latest release](https://github.com/xandral/lwwo/releases/latest)
+for Linux or macOS on x86-64 or ARM64, verifies the archive's SHA-256
+checksum and puts the executable in `$HOME/.local/bin`.
+
+```sh
+curl -fsSL --proto '=https' --proto-redir '=https' \
+  https://github.com/xandral/lwwo/releases/latest/download/install.sh -o install-lwwo.sh &&
+  sh install-lwwo.sh
+export PATH="$HOME/.local/bin:$PATH"
+lwwo --version
+```
+
+**Offline.** In a directory with `install.sh`, one [matching archive](docs/installation.md#install-offline)
+and its `.sha256` file, `sh install.sh --archive ./lwwo-*.tar.gz` installs
+the executable. An extracted archive also works directly with
+`export PATH="$PWD/bin:$PATH"` and includes the examples below.
+
+**From source.** The [source build](docs/installation.md#build-from-source) needs Rust, a C
+toolchain and `protoc`. In a checkout, `cargo build --release --locked`
+produces `target/release/lwwo`.
+
+[Pin a version or install offline](docs/installation.md) ·
+[Upgrade and rollback](docs/installation.md#upgrade-and-rollback) ·
+[Changelog](CHANGELOG.md)
+
 ## Quick start
 
-Building from source requires [Rust via rustup](https://rustup.rs/), a C toolchain for
-bundled SQLite and the Protocol Buffers compiler (`brew install protobuf` on
-macOS, `apt install build-essential protobuf-compiler` on Debian or Ubuntu).
-The repository pins the Rust toolchain.
+The binary includes a workflow that runs two commands in sequence.
+These commands work in an empty directory.
 
 ```sh
-git clone https://github.com/xandral/lwwo.git
-cd lwwo
-cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
+lwwo init
+lwwo check hello.yaml
+lwwo local hello.yaml --param name=Ada
 ```
 
-The resulting `target/release/lwwo` runs on its own. With a binary archive
-from `make dist`, the only setup step from the extracted directory is
-`export PATH="$PWD/bin:$PATH"`.
-
-From the project directory, these commands validate a schedule and execute
-the example once.
-
-```sh
-lwwo check examples/dags/etl_sales.yaml --next 3
-lwwo local examples/dags/etl_sales.yaml --param country=FR
-```
-
-`check` works offline. It prints dependencies and the next three fire times
-in the workflow's time zone. `local` starts a temporary master and worker,
-prints each attempt's output and exits with the result. The sample deliberately
-fails `clean` once. After a five-second delay it retries, then `load` runs.
-The last line is `etl_sales: success`.
+`init` writes [hello.yaml](examples/dags/hello.yaml) and preserves any existing
+file. `check` prints dependencies offline. `local` starts a temporary master
+and worker, prints `Hello, Ada!` and ends with `hello: success`. Editing the
+commands in `hello.yaml` and running `local` again needs no server setup.
 
 **Only trusted files should run.** Tasks execute as the current user.
 `local` removes its temporary state on completion. Files that tasks write
@@ -67,6 +79,20 @@ For a tour with simulated data, `lwwo tui --demo` opens the run list.
 <kbd>↓</kbd> <kbd>Enter</kbd> <kbd>Tab</kbd> opens the graph pictured above.
 <kbd>Enter</kbd> shows the selected task's logs, <kbd>?</kbd> lists the keys
 and <kbd>q</kbd> quits.
+
+## See a retry
+
+The remaining examples use the `examples/` directory from the
+[unpacked archive](docs/installation.md#install-offline) or source checkout.
+
+```sh
+lwwo check examples/dags/etl_sales.yaml --next 3
+lwwo local examples/dags/etl_sales.yaml --param country=FR
+```
+
+`check` previews the next three scheduled times in Europe/Rome. The first
+`clean` attempt deliberately fails. After a five-second delay it retries,
+then `load` runs. The last line is `etl_sales: success`.
 
 ## A report from real files
 
@@ -133,11 +159,10 @@ users can submit commands. Shared hosts need [authenticated workers](docs/operat
 lwwo standalone
 ```
 
-In a second terminal, from the project directory, `lwwo status` shows
-the master's address. The default is `127.0.0.1:7070`.
+In a second terminal with the same `PATH` and working directory,
+`lwwo status` shows the master's address. The default is `127.0.0.1:7070`.
 
 ```sh
-export PATH="$PWD/target/release:$PWD/bin:$PATH"
 lwwo status
 lwwo apply examples/dags/etl_sales.yaml
 lwwo run etl_sales --param country=FR
@@ -199,6 +224,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-`make dist` builds a native archive under `target/dist/` with the binary,
-examples, documentation, licence and a separate SHA-256 checksum. Packaging
-uses `make`, `tar` and `shasum`.
+`make dist` writes the native archive, checksum and installer to `target/dist/`.
+These three files can be shared with a colleague on the same platform.
+`make test-dist` also installs the archive in a temporary home and runs
+all three examples. [Release checks and publishing](docs/releases.md)

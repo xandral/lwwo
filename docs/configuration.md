@@ -165,6 +165,12 @@ labels = ["big"]
 
 ## Local execution and validation
 
+`lwwo init [file]` creates a two-task workflow named `hello`. The default
+destination is `hello.yaml` in the current directory. The file is created
+exclusively, so an existing file or link is preserved. The command needs
+no configuration or server. The workflow has no schedule and accepts a
+`name` parameter, as in `lwwo local hello.yaml --param name=Ada`.
+
 `lwwo check <file>... [--next N]` validates each file offline and prints
 the task dependencies. `N` ranges from 1 to 100. Times include the UTC
 offset for the DAG's time zone. The preview assumes UTC when the zone is
