@@ -33,12 +33,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler shellcheck
-      - name: Check formatting and dependencies
-        run: |
-          cargo fmt --all --check
-          test "$(cargo tree --locked -p lwwo-core --edges normal --prefix none | wc -l)" -eq 1
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          shellcheck install.sh packaging/*.sh
+      - name: Check shell scripts
+        run: shellcheck install.sh packaging/*.sh
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+      - name: Check that lwwo-core has no runtime dependencies
+        run: test "$(cargo tree --locked -p lwwo-core --edges normal --prefix none | wc -l)" -eq 1
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - name: Exercise the native package
         if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'

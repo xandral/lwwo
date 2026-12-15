@@ -95,6 +95,15 @@ ARCH=unknown
 reject --replace
 ARCH=arm64
 archive="$release/lwwo-1.2.3-aarch64-apple-darwin.tar.gz"
+mkdir offline
+local_archive="$PWD/offline/${archive##*/}"
+cp "$archive" "$local_archive"
+reject --replace --archive "$local_archive"
+grep -Fq "expected $local_archive and $local_archive.sha256" install.log
+mv "$local_archive" offline/saved.tar.gz
+cp "$archive.sha256" "$local_archive.sha256"
+reject --replace --archive "$local_archive"
+grep -Fq "expected $local_archive and $local_archive.sha256" install.log
 cat "$archive.sha256" >> "$SERVER/latest/download/SHA256SUMS"
 reject --replace
 cp "$archive" good.tar.gz

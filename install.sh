@@ -109,8 +109,9 @@ install_lwwo() {
 
     if [ -n "$archive" ]; then
         case "$archive" in /*) ;; *) archive="$PWD/$archive" ;; esac
-        [ -f "$archive" ] && [ -f "$archive.sha256" ] ||
+        if [ ! -f "$archive" ] || [ ! -f "$archive.sha256" ]; then
             fail "expected $archive and $archive.sha256"
+        fi
         checksums="$archive.sha256"
     else
         command -v curl >/dev/null 2>&1 || fail "install curl or use --archive"
